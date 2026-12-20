@@ -20,6 +20,12 @@ cd Noice-Remove-realtime
 
 Installer memilih paket `.deb` lokal atau mengunduhnya dari GitHub, memeriksa checksum, lalu memanggil APT untuk memasang aplikasi beserta dependensinya.
 
+Jika dependensi PipeWire dan GTK sudah tersedia dan Anda ingin memasang hanya untuk akun pengguna tanpa sudo:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/RamonVeredic/Noice-Remove-realtime/master/install.sh | bash -s -- --user
+```
+
 ## Instalasi aplikasi (.deb)
 
 Paket aplikasi siap dipasang tersedia di folder `dist/`. Pada Debian atau Ubuntu x86_64, buka paket dengan penginstal aplikasi, atau jalankan:

@@ -12,6 +12,19 @@ if [[ "$(dpkg --print-architecture)" != "amd64" ]]; then
 fi
 
 script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
+if [[ "${1:-}" == "--user" ]]; then
+    if [[ "$(basename -- "$0")" == "install.sh" && -f "$script_dir/install.py" ]]; then
+        exec python3 "$script_dir/install.py"
+    fi
+    source_dir="$(mktemp -d)"
+    trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" "$source_dir"' EXIT
+    curl -fLsS "https://codeload.github.com/$repository/tar.gz/refs/heads/$branch" -o "$source_dir/source.tar.gz"
+    mkdir "$source_dir/project"
+    tar -xzf "$source_dir/source.tar.gz" -C "$source_dir/project" --strip-components=1
+    python3 "$source_dir/project/install.py"
+    exit 0
+fi
+
 temp_dir="$(mktemp -d)"
 cleanup() {
     [[ ! -e "$temp_dir/$package" ]] || rm -- "$temp_dir/$package"
@@ -21,7 +34,7 @@ cleanup() {
 trap cleanup EXIT
 chmod 755 "$temp_dir"
 
-if [[ -f "$script_dir/dist/$package" && -f "$script_dir/dist/$checksum" ]]; then
+if [[ "$(basename -- "$0")" == "install.sh" && -f "$script_dir/dist/$package" && -f "$script_dir/dist/$checksum" ]]; then
     cp "$script_dir/dist/$package" "$script_dir/dist/$checksum" "$temp_dir/"
 else
     for file in "$package" "$checksum"; do
