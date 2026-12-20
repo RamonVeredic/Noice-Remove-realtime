@@ -1,0 +1,14 @@
+[Unit]
+Description=Noice Remove realtime
+Requires=pipewire.service
+After=pipewire.service wireplumber.service
+PartOf=pipewire.service
+
+[Service]
+Environment=LADSPA_PATH=%h/.local/lib/ladspa
+ExecStart=/usr/bin/pipewire -c filter-chain.conf
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=default.target

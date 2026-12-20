@@ -1,0 +1,388 @@
+#!/usr/bin/python3
+"""Configure Noice Remove realtime for microphone input."""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gtk
+
+CONFIG = Path.home() / ".config/pipewire/filter-chain.conf.d/90-noice-remove-realtime.conf"
+SERVICE = "noice-remove-realtime.service"
+GAIN = "Physical microphone gain"
+FILTER_SOURCE = "noice_remove_realtime"
+FILTER_STRENGTH = "Kekuatan filter noise (%)"
+
+CONTROLS = {
+    "VAD Threshold (%)": (0, 99, 1),
+    FILTER_STRENGTH: (0, 100, 1),
+    "VAD Grace Period (ms)": (0, 1000, 10),
+    "Retroactive VAD Grace (ms)": (0, 200, 10),
+}
+
+
+def control_pattern(name):
+    if name == FILTER_STRENGTH:
+        name = "Dry Mix"
+    return re.compile(r'("' + re.escape(name) + r'"\s*=\s*)([\d.]+)')
+
+
+def read_values(config):
+    values = {}
+    for name in CONTROLS:
+        match = control_pattern(name).search(config)
+        if match is None:
+            raise ValueError(f"Parameter tidak ditemukan: {name}")
+        value = float(match.group(2))
+        values[name] = round(100 - value * 100, 4) if name == FILTER_STRENGTH else value
+    return values
+
+
+def find_source_id(name):
+    nodes = json.loads(subprocess.check_output(["pw-dump"], text=True, timeout=5))
+    for node in nodes:
+        if node.get("type") != "PipeWire:Interface:Node":
+            continue
+        props = node.get("info", {}).get("props", {})
+        if props.get("node.name") == name:
+            return str(node["id"])
+    return None
+
+
+def physical_source_id():
+    config = CONFIG.read_text()
+    match = re.search(r'target\.object\s*=\s*"([^"]+)"', config)
+    if match is None:
+        raise ValueError("Mikrofon fisik tidak ditemukan dalam konfigurasi.")
+    source = find_source_id(match.group(1))
+    if source is None:
+        raise ValueError("Mikrofon fisik tidak tersedia.")
+    return source
+
+
+def get_gain():
+    output = subprocess.check_output(
+        ["wpctl", "get-volume", physical_source_id()], text=True, timeout=5
+    )
+    match = re.search(r"Volume:\s*([\d.]+)", output)
+    if match is None:
+        raise ValueError("Level mikrofon tidak dapat dibaca.")
+    return float(match.group(1)) * 100
+
+
+def set_gain(percent):
+    subprocess.run(
+        ["wpctl", "set-volume", physical_source_id(), f"{percent / 100:.2f}"],
+        check=True, capture_output=True, text=True, timeout=5,
+    )
+
+
+def write_config(content):
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir=CONFIG.parent, prefix=".rnnoise-", delete=False
+    ) as file:
+        file.write(content)
+        temporary = Path(file.name)
+    try:
+        temporary.chmod(CONFIG.stat().st_mode & 0o777)
+        os.replace(temporary, CONFIG)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def restart_filter():
+    subprocess.run(
+        ["systemctl", "--user", "try-restart", SERVICE],
+        check=True, capture_output=True, text=True, timeout=10,
+    )
+
+
+def filter_is_active():
+    return subprocess.run(
+        ["systemctl", "--user", "is-active", "--quiet", SERVICE], timeout=5
+    ).returncode == 0
+
+
+def set_default_source(source_id):
+    subprocess.run(
+        ["wpctl", "set-default", source_id],
+        check=True, capture_output=True, text=True, timeout=5,
+    )
+
+
+def start_filter():
+    subprocess.run(
+        ["systemctl", "--user", "start", SERVICE],
+        check=True, capture_output=True, text=True, timeout=10,
+    )
+    try:
+        for _ in range(30):
+            source = find_source_id(FILTER_SOURCE)
+            if source is not None:
+                set_default_source(source)
+                return
+            time.sleep(0.1)
+        raise ValueError("Mikrofon Noice Remove realtime tidak muncul.")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        stop_filter()
+        raise
+
+
+def stop_filter():
+    try:
+        default = subprocess.check_output(
+            ["wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@"], text=True, timeout=5
+        )
+        if re.search(r'node\.name\s*=\s*"noice_remove_realtime"', default):
+            set_default_source(physical_source_id())
+    finally:
+        subprocess.run(
+            ["systemctl", "--user", "stop", SERVICE],
+            check=True, capture_output=True, text=True, timeout=10,
+        )
+
+
+def apply_values(values):
+    original = CONFIG.read_text()
+    updated = original
+    for name, value in values.items():
+        if name == FILTER_STRENGTH:
+            value = (100 - value) / 100
+        updated, count = control_pattern(name).subn(
+            lambda match: f"{match.group(1)}{value:g}", updated
+        )
+        if count != 1:
+            raise ValueError(f"Parameter tidak valid: {name}")
+    if updated != original:
+        write_config(updated)
+        try:
+            restart_filter()
+        except (OSError, subprocess.SubprocessError):
+            write_config(original)
+            restart_filter()
+            raise
+
+
+class MicRemoveNoice(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="local.noiceremove.MicRemoveNoice")
+        self.scales = {}
+
+    def do_activate(self):
+        if self.get_active_window():
+            self.get_active_window().present()
+            return
+
+        window = Gtk.ApplicationWindow(application=self)
+        window.set_title("Mic remove noice")
+        window.set_default_size(530, 620)
+
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        content.set_margin_top(22)
+        content.set_margin_bottom(22)
+        content.set_margin_start(24)
+        content.set_margin_end(24)
+        self.scroll = Gtk.ScrolledWindow()
+        self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroll.set_child(content)
+        window.set_child(self.scroll)
+
+        title = Gtk.Label(label="Mic remove noice")
+        title.set_xalign(0)
+        title.add_css_class("title-1")
+        content.append(title)
+
+        subtitle = Gtk.Label(
+            label="Noice Remove realtime · RNNoise"
+        )
+        subtitle.set_xalign(0)
+        subtitle.set_wrap(True)
+        subtitle.add_css_class("dim-label")
+        content.append(subtitle)
+
+        service_actions = Gtk.Box(spacing=8)
+        self.start_button = Gtk.Button(label="Mulai")
+        self.start_button.add_css_class("suggested-action")
+        self.start_button.connect("clicked", self.start)
+        service_actions.append(self.start_button)
+        self.stop_button = Gtk.Button(label="Berhenti")
+        self.stop_button.connect("clicked", self.stop)
+        service_actions.append(self.stop_button)
+        self.service_status = Gtk.Label()
+        self.service_status.set_xalign(0)
+        self.service_status.set_hexpand(True)
+        service_actions.append(self.service_status)
+        content.append(service_actions)
+
+        self.add_control(
+            content, GAIN, "Gain mikrofon fisik (%)",
+            "Turunkan jika suara pecah atau sember. Mulai di 45%.",
+            bounds=(0, 100, 1),
+        )
+        self.add_control(
+            content, FILTER_STRENGTH, FILTER_STRENGTH,
+            "Semakin tinggi, semakin kuat noise diredam. Turunkan jika suara kurang alami.",
+        )
+        self.add_control(
+            content, "VAD Threshold (%)", "Ambang deteksi suara (%)",
+            "Turunkan jika suara pelan atau awal kata sering hilang.",
+        )
+        self.add_control(
+            content, "VAD Grace Period (ms)", "Waktu tahan suara (ms)",
+            "Membantu mempertahankan akhir kata dan kalimat.",
+        )
+        self.add_control(
+            content, "Retroactive VAD Grace (ms)", "Pelindung awal kata (ms)",
+            "Melindungi awal kata dengan tambahan sedikit latensi.",
+        )
+
+        presets = Gtk.Box(spacing=8)
+        for label, values in (
+            ("Natural", (60, 10, 300, 0)),
+            ("Seimbang", (80, 25, 300, 10)),
+            ("Redam lebih kuat", (90, 50, 200, 0)),
+            ("Tanpa filter", (0, 0, 300, 0)),
+        ):
+            button = Gtk.Button(label=label)
+            button.connect("clicked", self.load_preset, values)
+            presets.append(button)
+        content.append(presets)
+
+        actions = Gtk.Box(spacing=10)
+        actions.set_halign(Gtk.Align.END)
+        cancel = Gtk.Button(label="Muat ulang")
+        cancel.connect("clicked", self.load_current)
+        actions.append(cancel)
+        apply = Gtk.Button(label="Terapkan")
+        apply.add_css_class("suggested-action")
+        apply.connect("clicked", self.apply)
+        actions.append(apply)
+        content.append(actions)
+
+        self.status = Gtk.Label()
+        self.status.set_xalign(0)
+        self.status.set_wrap(True)
+        self.status.add_css_class("dim-label")
+        content.append(self.status)
+
+        self.load_current()
+        window.present()
+
+    def add_control(self, parent, name, title, description, bounds=None):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        heading = Gtk.Label(label=title)
+        heading.set_xalign(0)
+        heading.add_css_class("heading")
+        box.append(heading)
+
+        details = Gtk.Label(label=description)
+        details.set_xalign(0)
+        details.set_wrap(True)
+        details.add_css_class("dim-label")
+        box.append(details)
+
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, *(bounds or CONTROLS[name]))
+        scale.set_digits(0)
+        scale.set_draw_value(True)
+        scale.set_value_pos(Gtk.PositionType.RIGHT)
+        scale.set_hexpand(True)
+
+        wheel = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
+        wheel.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        wheel.connect("scroll", self.scroll_panel)
+        scale.add_controller(wheel)
+
+        box.append(scale)
+        self.scales[name] = scale
+        parent.append(box)
+
+    def scroll_panel(self, controller, _dx, dy):
+        adjustment = self.scroll.get_vadjustment()
+        increment = (
+            adjustment.get_step_increment()
+            if controller.get_unit() == Gdk.ScrollUnit.WHEEL
+            else 1
+        )
+        upper = max(adjustment.get_lower(), adjustment.get_upper() - adjustment.get_page_size())
+        value = adjustment.get_value() + dy * increment
+        adjustment.set_value(min(upper, max(adjustment.get_lower(), value)))
+        return True
+
+    def load_preset(self, _button, values):
+        for name, value in (
+            (FILTER_STRENGTH, values[0]),
+            ("VAD Threshold (%)", values[1]),
+            ("VAD Grace Period (ms)", values[2]),
+            ("Retroactive VAD Grace (ms)", values[3]),
+        ):
+            self.scales[name].set_value(value)
+        self.status.set_label("Preset dipilih. Tekan Terapkan untuk mengaktifkan.")
+
+    def load_current(self, *_args):
+        try:
+            values = read_values(CONFIG.read_text())
+            values[GAIN] = get_gain()
+            for name, value in values.items():
+                self.scales[name].set_value(value)
+            self.refresh_service_status()
+            self.status.set_label("Pengaturan dimuat.")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            self.status.set_label(str(error))
+
+    def refresh_service_status(self):
+        active = filter_is_active()
+        self.start_button.set_sensitive(not active)
+        self.stop_button.set_sensitive(active)
+        self.service_status.set_label("Filter aktif" if active else "Filter berhenti")
+        return active
+
+    def save_settings(self):
+        values = {name: self.scales[name].get_value() for name in CONTROLS}
+        gain = self.scales[GAIN].get_value()
+        if abs(gain - get_gain()) > 0.5:
+            set_gain(gain)
+        apply_values(values)
+
+    def apply(self, _button):
+        try:
+            self.save_settings()
+            active = self.refresh_service_status()
+            self.status.set_label(
+                "Pengaturan diterapkan." if active else "Pengaturan disimpan. Tekan Mulai saat diperlukan."
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            self.status.set_label(f"Gagal menerapkan: {error}")
+
+    def start(self, _button):
+        try:
+            self.save_settings()
+            start_filter()
+            self.status.set_label("Noice Remove realtime aktif sebagai input default.")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            self.status.set_label(f"Gagal memulai: {error}")
+        self.refresh_service_status()
+
+    def stop(self, _button):
+        try:
+            stop_filter()
+            self.status.set_label("Filter dihentikan. Mikrofon fisik kembali aktif.")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            self.status.set_label(f"Gagal menghentikan: {error}")
+        self.refresh_service_status()
+
+
+if __name__ == "__main__":
+    if "--check" in sys.argv:
+        print(read_values(CONFIG.read_text()))
+        print(f"Gain: {get_gain():g}%")
+    else:
+        MicRemoveNoice().run(sys.argv)
