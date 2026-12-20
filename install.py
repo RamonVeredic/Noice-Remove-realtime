@@ -114,7 +114,7 @@ def desktop_exec_path(path):
 
 def install(source):
     check_dependencies()
-    config = HOME_DIR / ".config/pipewire/filter-chain.conf.d/90-noice-remove-realtime.conf"
+    config = HOME_DIR / ".config/pipewire/noice-remove-realtime.conf"
     if config.exists() and source is None:
         current = config.read_text()
         match = re.search(r'target\.object\s*=\s*"([^"]+)"', current)
@@ -133,7 +133,7 @@ def install(source):
         if count != 1:
             raise RuntimeError("Konfigurasi lama tidak memiliki target mikrofon yang valid.")
     else:
-        text = (PROJECT / "90-noice-remove-realtime.conf").read_text().replace("@MIC_SOURCE@", source)
+        text = (PROJECT / "noice-remove-realtime.conf").read_text().replace("@MIC_SOURCE@", source)
 
     write_file(plugin, binary)
     write_file(executable, (PROJECT / "noice-remove-realtime").read_bytes(), 0o755)

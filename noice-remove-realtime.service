@@ -6,7 +6,7 @@ PartOf=pipewire.service
 
 [Service]
 Environment=LADSPA_PATH=%h/.local/lib/ladspa
-ExecStart=/usr/bin/pipewire -c filter-chain.conf
+ExecStart=/usr/bin/pipewire -c noice-remove-realtime.conf
 Restart=on-failure
 RestartSec=2s
 
