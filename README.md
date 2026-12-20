@@ -60,7 +60,7 @@ Installer memilih mikrofon fisik yang menjadi input default Ubuntu. Jika terdapa
 ./install.py --source NAMA_NODE
 ```
 
-Installer mengunduh RNNoise LADSPA v1.22 dari rilis resmi dan memvalidasi checksum SHA-256. Internet hanya diperlukan untuk pengunduhan awal. Pemrosesan suara berjalan offline.
+Installer mengambil plugin RNNoise LADSPA v1.22 dari paket yang sudah disertakan, atau mengunduhnya dari rilis resmi jika paket belum tersedia, dan memvalidasi checksum SHA-256. Internet hanya diperlukan untuk pengunduhan awal. Pemrosesan suara berjalan offline.
 
 ## Penggunaan
 

@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import urllib.request
 import zipfile
 
@@ -89,6 +90,19 @@ def verified_plugin(destination):
         existing = destination.read_bytes()
         if hashlib.sha256(existing).hexdigest() == PLUGIN_SHA256:
             return existing
+    packages = sorted(PROJECT.glob("dist/noice-remove-realtime_*_amd64.deb"))
+    if packages and shutil.which("dpkg-deb"):
+        archive = subprocess.check_output(
+            ["dpkg-deb", "--fsys-tarfile", str(packages[-1])], timeout=30
+        )
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as package:
+            member = package.extractfile("./usr/lib/noice-remove-realtime/ladspa/librnnoise_ladspa.so")
+            if member is None:
+                raise RuntimeError("Plugin RNNoise tidak ditemukan dalam paket.")
+            binary = member.read()
+        if hashlib.sha256(binary).hexdigest() != PLUGIN_SHA256:
+            raise RuntimeError("Checksum plugin RNNoise dalam paket tidak cocok.")
+        return binary
     print("Mengunduh RNNoise v1.22 dari GitHub resmi...")
     with urllib.request.urlopen(RELEASE_URL, timeout=60) as response:
         archive = response.read()
